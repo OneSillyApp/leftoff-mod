@@ -699,8 +699,8 @@ const SESSION_ORDER = ['id', 'title', 'title_source', 'machine', 'cwd', 'repo', 
 // Fields persisted so status survives a daemon restart (beyond the spec's Session JSON).
 export const SESSION_EXTRA = ['inTurn', 'needsInput', 'backgroundTasks', 'turnsSinceCheckpoint', 'dormantStretch',
   'finalCheckpointDone', 'firstPrompt', 'lastPreview', 'lastNotification', 'lastEventAt', 'statusChanges', 'folder',
-  'pid', 'tty', 'pidStartedAt', 'pidSource', 'term', 'closedAt', 'answers', 'lastNotificationMessage', 'needsInputAt', 'question', 'questionAt',
-  'startSource', 'historyTurns', 'healedAt', 'healedVia', 'archivedReason', 'backend', 'prLinks', 'prUnlinked', 'todos', 'files', 'startRepo', 'editedRepos', 'parked', 'nonInteractive', 'transcriptCwd', 'doubtedCheckpoints', 'liveLink', 'transcriptTurns', 'wasLive', 'headless', 'startedFrom', 'startProject', 'backgroundList', 'doneAt', 'recap', 'reviewed', 'wtLook', 'prShort', 'decisionsGiven']
+  'pid', 'tty', 'outerTty', 'pidStartedAt', 'pidSource', 'term', 'closedAt', 'answers', 'lastNotificationMessage', 'needsInputAt', 'terminalPermissionState', 'question', 'questionAt',
+  'startSource', 'historyTurns', 'healedAt', 'healedVia', 'archivedReason', 'backend', 'prLinks', 'prUnlinked', 'todos', 'files', 'startRepo', 'editedRepos', 'parked', 'nonInteractive', 'transcriptCwd', 'doubtedCheckpoints', 'liveLink', 'transcriptTurns', 'wasLive', 'headless', 'startedFrom', 'startProject', 'backgroundList', 'doneAt', 'doneKeepRunning', 'recap', 'reviewed', 'wtLook', 'prShort', 'decisionsGiven', 'ccGoal']
 
 export const SESSION_FIELDS = ['id', 'title', 'titleSource', 'machine', 'cwd', 'repo', 'transcriptPath', 'model', 'surface', 'capture',
   'status', 'startedAt', 'lastActivityAt', 'lastHeartbeatAt', 'endedAt', 'endReason', 'turns', 'lastCheckpointId',
@@ -907,6 +907,15 @@ export function ttyPath(t) {
   return '/dev/' + (/^s\d+$/.test(s) ? 'tty' + s : s) // macOS `ps -o tt` prints "s003" for /dev/ttys003
 }
 
+// LEFTOFF_OUTER_TTY (set by `leftoff live`'s PTY proxy) -> a /dev/ path, or null for anything else
+export function outerTtyFrom(v) {
+  const s = String(v || '').trim()
+  return /^\/dev\/[A-Za-z0-9._/-]{1,60}$/.test(s) && !s.includes('..') ? s : null
+}
+
+// The tty Go looks for: the outer terminal's when a PTY proxy recorded one, else the session's own
+export function jumpTty(s) { return (s && (outerTtyFrom(s.outerTty) || s.tty)) || null }
+
 // One line from the mod's process probe: "<pid> <tty> <etime>" -> { pid, tty, pidStartedAt }
 export function parseProcLine(line, now = Date.now()) {
   const parts = String(line || '').trim().split(/\s+/)
@@ -933,7 +942,7 @@ export function computeStatus(s, now, cfg = DEFAULT_CONFIG) {
     const pidFresh = !isNaN(seen) && now - seen <= Math.max(cfg.staleAfterSec * 1000, 90000)
     if (!pidFresh && !isNaN(hb) && now - hb > cfg.staleAfterSec * 1000) return 'stale'
   }
-  if (s.needsInput || s.termPrompt) return 'needs_input' // 2026-11-08: or a prompt only the terminal shows (the daemon reads it from the transcript)
+  if (hasInputWait(s) || s.termPrompt) return 'needs_input' // 2026-11-08: or a prompt only the terminal shows (the daemon reads it from the transcript)
   if (s.inTurn) {
     // Hooks-only capture sees no event when a turn is interrupted (Stop does not
     // fire), so a turn that has been silent for twice the dormancy window is
@@ -1001,6 +1010,53 @@ export function isGhostSession(s, checkpointCount = 0) {
   return isEmptySession(s, checkpointCount) && !s.cwd && !(Number(s.pid) > 1)
 }
 
+
+// Terminal-only mod notices are separate from the classic Notification flag
+// and from the daemon's answerable asks. Neither can resolve the other.
+export function terminalPermission(s, pick = null) {
+  const pending = s.terminalPermissionState?.pending
+  return (pick ? pending?.find(pick) : pending?.[0]) || null
+}
+export function hasInputWait(s) { return !!s.needsInput || !!terminalPermission(s) }
+
+function permissionUse(x) {
+  return x && typeof x.id === 'string' && x.id.length > 0 && x.id.length <= 200 && Number.isFinite(x.checkedAt)
+}
+
+function terminalPermissionEvent(s, ev, d, at) {
+  const fromMod = ev.capture === 'mod' && d.fromMod === true
+  const note = ev.type === 'notification' && fromMod && d.notificationType === 'permission_prompt' && permissionUse(d.terminalPermission)
+  const settled = ev.type === 'activity' && fromMod && d.kind === 'terminal_permission_resolved' && permissionUse(d.terminalPermission)
+  const boundary = ev.type === 'session.ended' || (ev.type === 'turn_completed' && !d.again && !d.otherTurn && d.settledBy !== 'transcript')
+  if (!note && !settled && !boundary) return false
+  const state = s.terminalPermissionState || (s.terminalPermissionState = { pending: [], settled: [], boundaryAt: 0 })
+  const boundaryAt = ms(d.completedAt || ev.at)
+  if (boundary && boundaryAt > state.boundaryAt) {
+    state.boundaryAt = boundaryAt
+    // Within a turn, retain resolutions for deliveries that arrive out of
+    // order. At a real turn boundary older records (and replays) can go.
+    // Keep ties: timestamps alone do not order two callbacks in the same ms.
+    state.pending = state.pending.filter((x) => x.checkedAt >= state.boundaryAt)
+    state.settled = state.settled.filter((x) => x.checkedAt >= state.boundaryAt)
+  }
+  if (settled) {
+    const { id, checkedAt } = d.terminalPermission
+    if (checkedAt >= state.boundaryAt) {
+      const same = (x) => x.id === id && x.checkedAt === checkedAt
+      state.pending = state.pending.filter((x) => !same(x))
+      if (!state.settled.some(same)) state.settled.push({ id, checkedAt })
+    }
+  }
+  if (note) {
+    const { id, checkedAt } = d.terminalPermission
+    const same = (x) => x.id === id && x.checkedAt === checkedAt
+    if (checkedAt >= state.boundaryAt && !state.settled.some(same) && !state.pending.some(same)) {
+      state.pending.push({ id, checkedAt, at: typeof ev.at === 'string' ? ev.at : at, message: d.message ? clip(d.message, 200) : null })
+    }
+  }
+  return note // don't overwrite the flag for unrelated legacy notices or questions
+}
+
 export function applyEvent(s, ev) {
   const at = toIso(ev.at) || toIso(Date.now())
   const d = ev.data || {}
@@ -1027,6 +1083,9 @@ export function applyEvent(s, ev) {
   if (d.proc && typeof d.proc === 'object' && Number(d.proc.pid) > 1) {
     s.pid = Number(d.proc.pid)
     s.tty = d.proc.tty || null
+    // 2026-11-30 the terminal tab you see, when a PTY proxy sits between it and the agent (Go uses it first)
+    const outer = outerTtyFrom(d.proc.outerTty)
+    if (outer) s.outerTty = outer; else delete s.outerTty
     s.pidStartedAt = d.proc.pidStartedAt || null
     s.pidSource = d.proc.source || (s.capture === 'mod' ? 'mod' : 'hook')
   }
@@ -1036,6 +1095,7 @@ export function applyEvent(s, ev) {
   // reopened process, codex resume) or a new prompt after the park clears it;
   // replayed older events (a Codex rollout read again) don't.
   if (s.parked && ms(at) > ms(s.parked.at) && unparks(s, ev, d)) delete s.parked
+  const handledPermission = (s.terminalPermissionState || s.capture === 'mod') && terminalPermissionEvent(s, ev, d, at)
   switch (ev.type) {
     case 'session.parked': {
       const prevLock = s.parked && s.parked.worktreeLock // parked again: the lock it already holds stays on record
@@ -1060,7 +1120,7 @@ export function applyEvent(s, ev) {
       if (s.capture === 'mod') s.lastHeartbeatAt = at
       break
     case 'activity':
-      if (d.kind === 'name') break // 0.8.6: a title heard by the status line is not activity
+      if (d.kind === 'name' || d.kind === 'terminal_permission_resolved') break // presentation, not tool activity
       activity()
       if (d.kind === 'tool' && d.phase === 'post' && s.needsInput && (s.lastNotification === 'permission_prompt' || s.capture === 'codex')) { s.needsInput = false; if (s.capture === 'codex') s.lastNotification = null }
       if (d.kind === 'prompt' || (d.kind === 'tool' && d.phase === 'post' && (d.tool === 'ExitPlanMode' || d.tool === 'AskUserQuestion'))) s.termPrompt = null // 2026-11-08: a prompt only the terminal showed was answered (or left)
@@ -1097,6 +1157,7 @@ export function applyEvent(s, ev) {
       s.questionAt = d.question ? at : null
       break
     case 'notification':
+      if (handledPermission) break
       s.lastNotification = d.notificationType || null
       s.lastNotificationMessage = d.message ? clip(d.message, 200) : null
       if (NEEDS_INPUT_NOTIFICATIONS.includes(d.notificationType) || /^elicitation/.test(d.notificationType || '')) {
@@ -1707,7 +1768,7 @@ export function buildCheckpointPrompt({ session, previous, messages, cfg = DEFAU
   // 2026-11-06: what the commands' own output shows got done, so the model says "Merged PR #53" and not "PR 53 was ready to merge"
   const work = workFacts(messages).map((f) => (f.kind === 'pr' || f.kind === 'commit' ? { ...f, title: f.title && red(f.title), subject: f.subject && red(f.subject) } : f)).map((f) => Object.fromEntries(Object.entries(f).filter(([, v]) => v !== undefined)))
   head.push('Verified from the commands\' output (git, gh, the test runner) this session: ' + (work.length ? work.map(renderWorkLine).join('; ') : 'no commit, PR, push or test run'))
-  if (session.needsInput) head.push('State: the session is waiting on the developer (' + (session.lastNotification || 'a prompt') + ').')
+  if (hasInputWait(session)) head.push('State: the session is waiting on the developer (' + (session.lastNotification || (terminalPermission(session) ? 'permission_prompt' : 'a prompt')) + ').')
   if (wantTitle) head.push('Also write the line: Title: <max 6 words>.')
   const slice = transcriptSlice(messages, { maxInputChars, cwd })
   const patterns = (cfg.redact && cfg.redact.patterns) || []
@@ -2157,7 +2218,7 @@ export function heuristicCheckpoint(messages, session = {}, { length = 'short', 
   let next = ''
   const tail = lastAssistant ? clip(lastAssistant.text, 4000).slice(-300) : ''
   const q = tail.match(/([^.!?\n]{8,200}\?)\s*$/)
-  if (session.needsInput) next = 'YOU: answer the pending ' + String(session.lastNotification || 'prompt').replace(/_/g, ' ') + ' in this session.'
+  if (hasInputWait(session)) next = 'YOU: answer the pending ' + String(session.lastNotification || (terminalPermission(session) ? 'permission_prompt' : 'prompt')).replace(/_/g, ' ') + ' in this session.'
   else if (q) next = 'YOU: ' + clip(q[1].trim(), 180)
   else if (lastError) next = 'Look at the last error and decide whether to retry or change approach.'
   else if (lastEdit >= 0 && lastCommit < lastEdit) next = 'Commit, or keep going.'

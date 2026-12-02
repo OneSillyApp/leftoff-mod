@@ -16,11 +16,12 @@ import {
   DEFAULT_CONFIG, DEFAULT_PORT, mergeConfig, resolveMachine, applyEvent, checkpointDue, buildCheckpointPrompt,
   parseCheckpointReply, retryCheckpointPrompt, mergeDecided, betterSalvage, heuristicCheckpoint, isEmptyCheckpoint, NOTHING_TO_CHECKPOINT, renderCheckpointMd, checkpointId, checkpointFileName,
   sessionFolderName, id8, clip, toIso, resumeCommand, repoName,
-  shortId, formatTabTitle, parseTabTitle, tabRenameWaits, detectTerminal, parseProcLine, trailingQuestion,
+  shortId, formatTabTitle, parseTabTitle, tabRenameWaits, detectTerminal, parseProcLine, outerTtyFrom, trailingQuestion,
   parseCheckpointArgs, SUMMARY_LENGTHS, parseBulletList, parseCatchupArgs,
   listHintFrom, backgroundListFrom, extractChecklists, parseTodoArgs, parseDoneArgs, detectBackend, parseParkArgs,
   boardLinkLines, isNonInteractive, isLeftoffHeadless, lockForPark, parkLockHeld, unlockParkLocks, parkWorktreeText, reconcileWithWork,
 } from './core.js'
+import { parseGoalArgs, parseClearArgs, goalReply, inStack, goalStackOf, isViewName } from './cp-goal.js'
 
 const PANE_ID = 'checkpoints'
 const POST_TIMEOUT_MS = 800
@@ -32,7 +33,7 @@ const START_SKIP_GRACE_MS = 15000 // the same for SessionStart (a cold start can
 const PERM_GRACE_MS = 1500 // how long a permission prompt tool.check saw waits for classic.PermissionRequest before the mod reports it
 
 // Module state. $.state is not used: the pane redraws with $.ui.invalidate.
-const MOD_VERSION = '0.9.19' // keep in step with .claude-plugin/plugin.json
+const MOD_VERSION = '0.9.20-beta.17' // keep in step with .claude-plugin/plugin.json
 
 const st = {
   internal: false,
@@ -74,6 +75,7 @@ const st = {
   listPending: false, // a list was saved or ticked here: tell Claude with the next prompt
   paneNeeds: 0, // sessions that need you (the pane's top line)
   turnStartAt: 0, // 2026-11-03 when this process's current turn started (turn.start)
+  permissionTurnId: null, // main turn only, for terminal-only Bash notice cleanup
   stopAt: 0, // and when a Stop last came (classic.Stop)
   // 2026-11-03 Claude Code 2.1.31x passes every classic.* event of a plugin you
   // installed over when its built-in cc-plugin-sec-default is seated first (a
@@ -81,7 +83,8 @@ const st = {
   classicSeen: false, // a classic.* hook of this mod ran in this process
   hooksSkipped: null, // the classic events we saw passed over, as last told to the daemon
   permAt: 0, // when classic.PermissionRequest last ran
-  watchAsks: {}, // tool_use_id -> { tool, at, reported, done }: permission prompts tool.check saw
+  watchAsks: {}, // tool_use_id -> { tool, at, bashId, reported }: permission prompts tool.check saw
+  pendingGoal: null, // 2026-11-13 /cp-clear <goal>: { goal }, sent with the next SessionStart (source clear)
 }
 
 // Millisecond precision: the daemon dedupes events per (sessionId, type, at).
@@ -258,12 +261,12 @@ async function heartbeat($) {
 
 // 2026-11-03 a turn completed and no Stop came for it within STOP_GRACE_MS:
 // report its end (once; nothing when this process doesn't hold a turn open).
-async function stopFallback($, completedAt, reason) {
+async function stopFallback($, completedAt, reason, otherTurn) {
   if (st.internal || !st.sessionId) return
   if (st.stopAt && st.stopAt >= (st.turnStartAt || 0)) return // its Stop came
   if (!(st.record && st.record.inTurn)) return
   st.stopAt = Date.now()
-  await sendOrSpool($, 'turn_completed', { endReason: String(reason || 'end').slice(0, 40), settledBy: 'mod', completedAt: new Date(completedAt).toISOString() })
+  await sendOrSpool($, 'turn_completed', { endReason: String(reason || 'end').slice(0, 40), settledBy: 'mod', completedAt: new Date(completedAt).toISOString(), ...(otherTurn ? { otherTurn: true } : {}) })
 }
 
 // ---------------------------------------------------------------- passed-over classic hooks (2026-11-03)
@@ -312,19 +315,22 @@ async function noteSkipped($, name) {
 function watchAsk($, e) {
   if (st.internal || st.headless || !st.sessionId) return
   const at = Date.now()
+  const bashId = !e.agentId && e.tool === 'Bash' && typeof e.tool_use_id === 'string' && e.tool_use_id ? e.tool_use_id : null
   const id = String(e.tool_use_id || (String(e.tool || '') + '@' + at))
-  st.watchAsks[id] = { tool: e.tool, at, reported: false, done: false }
+  if (bashId && Object.hasOwn(st.watchAsks, id)) return // duplicate check for this call
+  const watch = { tool: e.tool, at, bashId, reported: false }
+  st.watchAsks[id] = watch
   expectClassic($, 'PermissionRequest')
-  $.clock.after(PERM_GRACE_MS, () => { reportAsk($, id, e).catch(() => {}) })
+  $.clock.after(PERM_GRACE_MS, () => { reportAsk($, id, watch).catch(() => {}) })
 }
 
-async function reportAsk($, id, e) {
-  const w = st.watchAsks[id]
-  if (!w || w.done) return
+async function reportAsk($, id, w) {
+  if (st.watchAsks[id] !== w) return
   if (st.permAt >= w.at) { delete st.watchAsks[id]; return } // its PermissionRequest hook ran: the board has it
   w.reported = true
   await sendOrSpool($, 'notification', {
-    notificationType: 'permission_prompt', message: clip(askMessage(e.tool), 200), tool: e.tool || null, fromMod: true,
+    notificationType: 'permission_prompt', message: clip(askMessage(w.tool), 200), tool: w.tool || null, fromMod: true,
+    ...(w.bashId ? { terminalPermission: { id: w.bashId, checkedAt: w.at } } : {}),
     ...(st.hooksSkipped && st.hooksSkipped.length ? { hooksSkipped: st.hooksSkipped } : {}),
   })
 }
@@ -334,15 +340,32 @@ function askMessage(tool) {
   return 'Claude needs your permission to use ' + (tool || 'a tool')
 }
 
-// The prompt went away: the tool runs (tool.call) or the turn is over. Says so
-// only for prompts the mod reported (an activity the board reads as a tool
-// that ran, which ends "Needs you" for a permission prompt).
-async function settleAsks($, toolUseId, tool) {
+// A Bash progress hint belongs to the running shell, unlike tool.call entry
+// and PreToolUse, which can both precede a permission dialog. This only posts
+// a presentation observation, never a synthetic PostToolUse or ask verdict.
+function settleWatchedBash($, id) {
+  if (typeof id !== 'string' || !id || !Object.hasOwn(st.watchAsks, id)) return
+  const w = st.watchAsks[id]
+  if (w.bashId !== id) return
+  delete st.watchAsks[id]
+  if (!w.reported) return
+  const terminalPermission = { id, checkedAt: w.at }
+  // Defer the I/O, not the determination, so the render/tool hook needn't
+  // wait on the board. Taking the watch above also dedupes repeated renders.
+  $.clock.after(0, () => { sendOrSpool($, 'activity', { kind: 'terminal_permission_resolved', fromMod: true, terminalPermission }).catch(() => {}) })
+}
+
+// Keep the legacy activity for other tools and old no-id events. It is not
+// evidence about a keyed Bash permission notice.
+async function settleAsks($, toolUseId, tool, finishMainBash = false) {
   let reported = false
   for (const id of Object.keys(st.watchAsks)) {
     const w = st.watchAsks[id]
+    if (w.bashId) {
+      if (finishMainBash) settleWatchedBash($, id) // the owning main turn has ended
+      continue
+    }
     if (toolUseId !== undefined && (toolUseId ? id !== String(toolUseId) : w.tool !== tool)) continue
-    w.done = true
     if (w.reported) reported = true
     delete st.watchAsks[id]
   }
@@ -368,6 +391,9 @@ const COMMANDS = [
   // 2026-11-03 (1b): the repo's accepted decisions into the conversation on demand (when SessionStart was skipped, or after /clear).
   { key: 'decisions', names: ['cp-decisions', 'leftoff-decisions'], description: 'Leftoff: give Claude this repo\'s accepted decisions (the same list a new session starts with)', immediate: false },
   { key: 'done', names: ['cp-done', 'leftoff-done'], description: 'Leftoff: tick items on this session\'s list (/cp-done 3, /cp-done 2 4, /cp-done undo 3)', argumentHint: '<n…> [in <list>]', immediate: true },
+  // 2026-11-13 stack goals: what this session is for; /cp-clear is /clear with a new goal for the next session.
+  { key: 'goal', names: ['cp-goal'], description: 'Leftoff: what this session is for (its Stack\'s goal); join a Stack, start one, mark its goal done or reopen it', argumentHint: '[<stack> | new <goal> | done | reopen]', immediate: true },
+  { key: 'clear', names: ['cp-clear'], description: 'Leftoff: /clear, and the new session is for this goal (a Stack\'s name joins it; anything else starts one)', argumentHint: '<new goal>', immediate: false },
 ]
 
 async function registerCommands($) {
@@ -508,6 +534,164 @@ async function decisionsCommand($) {
   if (!t) return { text: r.json.repo ? 'Leftoff: this repo has no accepted decisions yet. Review proposed ones on the board.' : 'Leftoff: this folder isn\'t a repo Leftoff keeps a decision log for.' }
   const n = Number(r.json.count) || t.split('\n').filter((l) => l.startsWith('- ')).length
   return { text: 'Leftoff: gave Claude this repo\'s ' + n + ' accepted decision' + (n === 1 ? '' : 's') + ':\n' + t, context: [t] }
+}
+
+// ------------------------------------------------------------ goals (2026-11-13)
+
+// The daemon's POST /v1/stacks (and this session's own card) for /cp-goal and /cp-clear. Every
+// answer is one or two lines (cp-goal.js goalReply); a daemon that doesn't answer changes nothing.
+const GOAL_TIMEOUT_MS = 3000
+const DOWN = { text: goalReply({ kind: 'down' }) }
+function goalError(r) {
+  const j = (r && r.json) || {}
+  return { text: goalReply({ kind: 'error', message: (j.error && j.error.message) || j.message || ('the daemon said ' + (r ? r.status : 'nothing')) }) }
+}
+async function stacksCall($, body) { return api($, 'POST', '/v1/stacks', body, GOAL_TIMEOUT_MS) }
+// -> { pub } (null when the daemon doesn't know this session yet), or null when the daemon didn't answer
+async function ownCard($) {
+  const r = await api($, 'GET', '/v1/sessions?archived=1&limit=500&q=' + encodeURIComponent(st.sessionId), undefined, GOAL_TIMEOUT_MS)
+  if (!r || !r.ok || !r.json) return null
+  return { pub: (r.json.sessions || []).find((x) => x && x.id === st.sessionId) || null }
+}
+const userNamed = (titleSource) => titleSource === 'custom' || titleSource === 'manual'
+
+// Names the session after its goal through the usual /rename path, so its tab reads as the goal;
+// never over a name you gave it (/cp-name, your own /rename). titleSource 'goal' isn't yours, so a
+// later goal can rename it again.
+async function nameForGoal($, title) {
+  const t = clip(String(title || '').trim(), 60)
+  if (!t) return
+  // the board hears the new name only when the session really has it
+  if ((await renameSession($, t)) === 'applied') await sendOrSpool($, 'title_changed', { title: t, titleSource: 'goal' })
+}
+
+// Gives the session its name through the usual /rename path and says what happened: 'applied' (the tab has
+// it), 'refused' (a /rename that throws, or answers deny / unhandled / error, leaves nothing changed) or
+// 'unavailable' (Claude Code draws no terminal title and this terminal's tty isn't known, so there was
+// nothing to try). Run it after a command returns, never inside a command.run hook: Claude Code refuses
+// command.run from there.
+async function renameSession($, t) {
+  if (tabTitleOn()) {
+    if (st.titleOff && !(st.proc && st.proc.tty)) return 'unavailable'
+    if (!st.record) st.record = {}
+    const was = st.record.title
+    st.record.title = t
+    const applied = await applyTabTitle($, t, { force: true }) // a refused /rename leaves st.tabTitle null
+    if (applied && st.tabTitle === applied) return 'applied'
+    st.record.title = was
+    return 'refused'
+  }
+  try {
+    const r = await $.command.run({ command: 'rename', args: t })
+    return r && (r.unhandled || r.deny || r.error) ? 'refused' : 'applied'
+  } catch { return 'refused' }
+}
+
+// /cp-goal [<stack> | new <goal> | done | reopen]
+async function goalCommand($, args) {
+  if (st.internal || !st.sessionId) return { text: 'Leftoff: not in a tracked session.' }
+  const a = parseGoalArgs(args)
+  const sid = st.sessionId
+  if (a.kind === 'show' && a.usage) return { text: a.usage }
+  if (a.kind === 'join') {
+    if (isViewName(a.name)) return { text: goalReply({ kind: 'unknown', name: a.name }) }
+    const r = await stacksCall($, { op: 'move', session: sid, stack: a.name, how: 'goal' })
+    if (!r) return DOWN
+    if (r.status === 404) return { text: goalReply({ kind: 'unknown', name: a.name }) }
+    if (!r.ok || !r.json) return goalError(r)
+    const id = r.json.moved && r.json.moved[0] && r.json.moved[0].stack
+    const s = (r.json.stacks || []).find((x) => x.id === id) || { name: a.name, goal: '' }
+    return { text: goalReply({ kind: 'joined', stack: s.name, goal: s.goal, done: s.status === 'done' }) }
+  }
+  const card = await ownCard($)
+  if (!card) return DOWN
+  const pub = card.pub
+  if (a.kind === 'new') {
+    const c = await stacksCall($, { op: 'create', goal: a.goal, space: (pub && pub.space) || null })
+    if (!c) return DOWN
+    if (!c.ok || !c.json || !c.json.created) return goalError(c)
+    const id = c.json.created.id
+    const mv = await stacksCall($, { op: 'move', session: sid, stack: id, how: 'goal' })
+    if (!mv || !mv.ok || !mv.json) return { text: goalReply({ kind: 'error', message: 'made the stack “' + c.json.created.name + '” but couldn’t put this session in it: /cp-goal ' + c.json.created.name + ' tries again' }) }
+    const s = (mv.json.stacks || []).find((x) => x.id === id) || { name: c.json.created.name, goal: a.goal }
+    // after this command returns, as /cp-clear's /clear: /rename from inside a command.run hook is refused
+    if (!userNamed(pub && pub.titleSource)) { const t = s.goal || a.goal; $.clock.after(400, async () => { await nameForGoal($, t) }) }
+    return { text: goalReply({ kind: 'created', stack: s.name, goal: s.goal || a.goal }) }
+  }
+  if (a.kind === 'done' || a.kind === 'reopen') {
+    const sk = goalStackOf(pub) // any Stack it's in, by folder home too
+    if (!sk) return { text: goalReply({ kind: 'notIn' }) }
+    const r = await stacksCall($, { op: a.kind === 'done' ? 'goal-done' : 'goal-reopen', id: sk })
+    if (!r) return DOWN
+    if (!r.ok || !r.json) return goalError(r)
+    const s = (r.json.stacks || []).find((x) => x.id === sk) || { name: sk }
+    if (a.kind === 'reopen') return { text: goalReply({ kind: 'reopened', stack: s.name }) }
+    const l = await api($, 'GET', '/v1/sessions/' + encodeURIComponent(sid) + '/links', undefined, 800)
+    const link = (l && l.ok && l.json && l.json.local) || 'http://127.0.0.1:' + (st.port || 7429) + '/'
+    return { text: goalReply({ kind: 'done', stack: s.name, open: Number(r.json.open) || 0, link }) }
+  }
+  // show: its Stack's goal, or the best match for what it's about (Claude's /goal, else its first message)
+  if (inStack(pub)) {
+    const v = await api($, 'GET', '/v1/stacks', undefined, GOAL_TIMEOUT_MS)
+    if (!v) return DOWN
+    const s = v.ok && v.json && (v.json.stacks || []).find((x) => x.id === pub.stack)
+    if (s) return { text: goalReply({ kind: 'is', stack: s.name, goal: s.goal }) }
+  }
+  const m = await stacksCall($, { op: 'match', session: sid, limit: 1 })
+  if (!m) return DOWN
+  const top = m.ok && m.json && m.json.matches && m.json.matches[0]
+  return { text: top ? goalReply({ kind: 'suggest', stack: top.name, from: m.json.from }) : goalReply({ kind: 'nomatch' }) }
+}
+
+// 2026-11-16 what `leftoff live` asked for in Claude Code's environment (src/live-cmd.js startExtrasEnv):
+// LEFTOFF_STACK (a Stack's id or name; any other name makes one), LEFTOFF_GOAL (the new Stack's goal,
+// or alone a new Stack for it, as /cp-clear), LEFTOFF_NAME (the session's name, as /cp-name).
+// -> { goal: { stack, goal } | { name }, name } | null
+async function startExtras($) {
+  const one = (v) => String(v || '').replace(/\s+/g, ' ').trim()
+  let stack = '', goal = '', name = ''
+  try { stack = one(await $.env.get('LEFTOFF_STACK')).slice(0, 60); goal = one(await $.env.get('LEFTOFF_GOAL')).slice(0, 4000); name = one(await $.env.get('LEFTOFF_NAME')).slice(0, 120) } catch { return null }
+  if (!stack && !goal && !name) return null
+  return { goal: stack ? { stack, ...(goal ? { goal } : {}) } : goal ? { name: goal } : null, name: name || null }
+}
+
+// After /cp-clear's session.started: a goal that joined a Stack whose goal is done says so (as /cp-goal <name> does).
+async function saySpotForGoal($, goal) {
+  const v = await api($, 'GET', '/v1/stacks', undefined, 800)
+  const w = String(goal).toLowerCase()
+  const s = v && v.ok && v.json && (v.json.stacks || []).find((x) => x.id === goal || String(x.name).toLowerCase() === w)
+  if (s && s.status === 'done') { try { $.ui.toast(goalReply({ kind: 'joined', stack: s.name, goal: s.goal, done: true }), { timeoutMs: CLEAR_FAILED_MS }) } catch {} }
+}
+
+// /cp-clear <new goal>: keeps the goal in this process, runs the built-in /clear, and the next
+// SessionStart (source clear, the new session id) carries it with session.started; the daemon
+// joins the Stack it names or makes one (engine.startGoal). /clear runs after this command returns,
+// not inside it (Claude Code refuses command.run from a command.run hook: it would wait on the turn
+// the hook holds; seen on the 2.1.323 test kit), as /cp-park runs /exit. If /clear can't be run from
+// here, the goal is dropped and nothing changes.
+const CLEAR_FAILED_MS = 8000
+const PENDING_GOAL_MS = 15000 // how long /cp-clear's goal waits for its SessionStart (source clear)
+async function clearCommand($, args) {
+  if (st.internal || !st.sessionId) return { text: 'Leftoff: not in a tracked session.' }
+  const a = parseClearArgs(args)
+  if (a.usage) return { text: goalReply({ kind: 'clearUsage' }) }
+  const want = { goal: a.goal, from: st.sessionId, at: Date.now() }
+  st.pendingGoal = want
+  $.clock.after(400, async () => { await runClear($) })
+  // a /clear that never brings its SessionStart (skipped, or not run) mustn't give its goal to one you type later
+  $.clock.after(PENDING_GOAL_MS, () => { if (st.pendingGoal === want) st.pendingGoal = null })
+  return {}
+}
+async function runClear($) {
+  const want = st.pendingGoal
+  if (!want) return
+  try {
+    const r = await $.command.run({ command: 'clear' })
+    if (r && (r.unhandled || r.deny || r.error)) throw new Error('not run')
+  } catch {
+    if (st.pendingGoal === want) st.pendingGoal = null
+    try { $.ui.toast(goalReply({ kind: 'clearFailed' }), { timeoutMs: CLEAR_FAILED_MS }) } catch {}
+  }
 }
 
 // ------------------------------------------------------------ lists (v0.5.1)
@@ -690,7 +874,13 @@ const PROC_SCRIPT = 'p=$PPID; i=0; while [ "$i" -lt 4 ]; do c=$(LC_ALL=C ps -o c
 async function probeProcess($) {
   try {
     const r = await $.process.run(['sh', '-c', PROC_SCRIPT], { timeoutMs: 3000 })
-    if (r && r.exitCode === 0) return parseProcLine(String(r.stdout || '').trim().split('\n').pop(), Date.now())
+    if (r && r.exitCode === 0) {
+      const p = parseProcLine(String(r.stdout || '').trim().split('\n').pop(), Date.now())
+      // 2026-11-30 under `leftoff live`'s PTY proxy this process's tty is the proxy's inner one; the tab
+      // you see (for Go) is the proxy's, which it names in LEFTOFF_OUTER_TTY
+      if (p) { const outer = outerTtyFrom(await $.env.get('LEFTOFF_OUTER_TTY')); if (outer) p.outerTty = outer }
+      return p
+    }
   } catch {}
   return null
 }
@@ -779,7 +969,10 @@ async function applyTabTitle($, name, { force = false, current = null } = {}) {
     try { await $.process.run(['sh', '-c', 'printf "\\033]2;%s\\007" "$1" > "$2"', 'sh', title, tty], { timeoutMs: 2000 }) } catch {}
     return title
   }
-  try { await $.command.run({ command: 'rename', args: title }) } catch { st.tabTitle = null }
+  try {
+    const r = await $.command.run({ command: 'rename', args: title })
+    if (r && (r.unhandled || r.deny || r.error)) st.tabTitle = null // refused: it isn't the tab's title
+  } catch { st.tabTitle = null }
   return title
 }
 
@@ -909,6 +1102,31 @@ function afterCheckpoint($, cp, trigger) {
   return cp
 }
 
+// /cp-name <title> | --auto. The /rename runs just after this command returns, as /cp-clear's /clear:
+// Claude Code refuses command.run from inside a command.run hook. The toast says what the tab got. A name
+// you gave goes to the board unless the /rename was refused; where the terminal's title can't be changed at
+// all it still goes, and the toast says only the board has it. --auto's title is already the board's (the
+// daemon stored it), so a refusal says that instead of claiming a failure.
+const NAME_FAILED = 'Couldn’t rename this session. Try /rename yourself.'
+const NAME_BOARD_ONLY = 'Named it on the board; this terminal’s title couldn’t be changed'
+function renameLater($, title, { custom, note = '' }) {
+  $.clock.after(400, async () => {
+    try {
+      const out = await renameSession($, title)
+      if (out === 'applied') {
+        if (custom) await sendOrSpool($, 'title_changed', { title, titleSource: 'custom' })
+        $.ui.toast('Named this session “' + clip(title, 60) + '”' + note)
+      } else if (!custom) {
+        $.ui.toast(out === 'unavailable' ? NAME_BOARD_ONLY : 'Board title is now “' + clip(title, 60) + '”; this terminal’s title couldn’t be changed')
+      } else if (out === 'unavailable') {
+        await sendOrSpool($, 'title_changed', { title, titleSource: 'custom' })
+        $.ui.toast(NAME_BOARD_ONLY)
+      } else {
+        $.ui.toast(NAME_FAILED)
+      }
+    } catch { try { $.ui.toast(NAME_FAILED) } catch {} }
+  })
+}
 async function nameSession($, args) {
   let title = String(args || '').trim()
   if (!title) { $.ui.toast('Usage: /' + st.nameCommand + ' <title>   (or --auto: a new title from the latest messages)'); return {} }
@@ -916,21 +1134,10 @@ async function nameSession($, args) {
   if (/^(--auto|auto|-a)$/i.test(title)) {
     const r = st.sessionId ? await api($, 'POST', '/v1/sessions/' + encodeURIComponent(st.sessionId) + '/title/auto', {}, 30000) : null
     if (!(r && r.ok && r.json && r.json.title)) { $.ui.toast('Couldn’t make a title: ' + ((r && r.json && r.json.error && r.json.error.message) || 'the Leftoff daemon isn’t answering')); return {} }
-    title = r.json.title
-    if (tabTitleOn()) { if (!st.record) st.record = {}; st.record.title = title; await applyTabTitle($, title, { force: true }) }
-    else { try { await $.command.run({ command: 'rename', args: title }) } catch {} }
-    $.ui.toast('Named this session “' + clip(title, 60) + '” (from the latest messages)')
+    renameLater($, r.json.title, { custom: false, note: ' (from the latest messages)' })
     return {}
   }
-  if (tabTitleOn()) {
-    if (!st.record) st.record = {}
-    st.record.title = title
-    await applyTabTitle($, title, { force: true }) // runs /rename "<title>" (plus " · cp:<id>" when Go needs it)
-  } else {
-    try { await $.command.run({ command: 'rename', args: title }) } catch {}
-  }
-  await sendOrSpool($, 'title_changed', { title, titleSource: 'custom' })
-  $.ui.toast('Named this session “' + clip(title, 60) + '”')
+  renameLater($, title, { custom: true }) // runs /rename "<title>" (plus " · cp:<id>" when Go needs it)
   return {}
 }
 
@@ -1181,7 +1388,12 @@ export function register(on, options) {
       st.surface = surface
       st.backend = await readBackend($, model)
       st.hello = { cwd, repo, model, backend: st.backend, surface, proc: st.proc ? { ...st.proc, source: 'mod' } : null, term: st.term }
-      await sendOrSpool($, 'session.opened', st.hello)
+      // 2026-11-16 `leftoff live --stack <name> [--goal <words>] --name <title>`: once, on this process's first session
+      const ex = st.startExtrasDone ? null : await startExtras($)
+      st.startExtrasDone = true
+      await sendOrSpool($, 'session.opened', ex && ex.goal ? { ...st.hello, goal: ex.goal } : st.hello)
+      if (ex && ex.name) renameLater($, ex.name, { custom: true })
+      else if (ex && ex.goal && ex.goal.name) $.clock.after(400, async () => { await nameForGoal($, ex.goal.name) })
       if (repo) await unlockOwnParkLocks($, cwd) // 0.8.8
       if (st.heartbeat) st.heartbeat.cancel()
       st.heartbeat = $.clock.every(60000, () => { heartbeat($).catch(() => {}); startReplyLoop($) })
@@ -1213,13 +1425,22 @@ export function register(on, options) {
         if (e.source === 'resume' && e.cwd) await unlockOwnParkLocks($, e.cwd) // 0.8.8: /resume of a parked worktree session
       }
       if (!st.sessionId) st.sessionId = e.session_id
+      // 2026-11-13 /cp-clear <goal>: the new session is for that goal (taken once, on the clear it asked for)
+      const pg = st.pendingGoal
+      const goal = e.source === 'clear' && parentSessionId && pg && pg.from === parentSessionId && Date.now() - pg.at < PENDING_GOAL_MS ? pg.goal : null
+      if (e.source === 'clear') st.pendingGoal = null
       await sendOrSpool($, 'session.started', {
+        ...(goal ? { goal: { name: goal } } : {}),
         source: e.source, transcriptPath: e.transcript_path, cwd: e.cwd, sessionTitle: e.session_title, model: e.model, parentSessionId,
         backend: e.model ? await readBackend($, e.model) : (st.backend || null),
         // a new id in the same process (/clear, /resume) runs in the same tab
         ...(parentSessionId ? { proc: st.proc ? { ...st.proc, source: 'mod' } : null, term: st.term } : {}),
       })
-      if (!noTab()) {
+      if (goal) await saySpotForGoal($, goal)
+      // named after its goal (the /rename path), unless it carries a name you gave it
+      const yourName = !!(e.session_title && !parseTabTitle(e.session_title).id && e.session_title !== st.tabTitle)
+      if (goal && !yourName) await nameForGoal($, goal)
+      else if (!noTab()) {
         const own = e.session_title ? parseTabTitle(e.session_title) : null
         const name = own && !own.id ? own.name : (own && own.name) || st.daemonTitle || null
         await applyTabTitle($, name, { force: !!parentSessionId, current: e.session_title || null })
@@ -1238,6 +1459,7 @@ export function register(on, options) {
 
   on('classic.UserPromptSubmit', async ($, e, next) => {
     sawClassic($, 'UserPromptSubmit')
+    st.pendingGoal = null // 2026-11-13 you typed on: a /cp-clear goal still waiting for its /clear is stale
     await sendOrSpool($, 'activity', { kind: 'prompt', prompt: clip(e.prompt || '', 300), sessionTitle: e.session_title && e.session_title === st.tabTitle ? null : e.session_title, ...moved(e) }) // our own /rename isn't a name you chose
     return next(e)
   })
@@ -1254,6 +1476,7 @@ export function register(on, options) {
 
   on('turn.start', async ($, e, next) => {
     st.turnStartAt = Date.now()
+    if (!e.agentId) st.permissionTurnId = e.turnId || null
     await sendOrSpool($, 'turn_started', {})
     return next(e)
   })
@@ -1261,15 +1484,17 @@ export function register(on, options) {
   on('turn.complete', async ($, e, next) => {
     // classic.Stop reports a normal end with its details; Stop doesn't fire for
     // an interrupted or failed turn, so those are reported here.
-    await settleAsks($, undefined).catch(() => {}) // 2026-11-03 a permission prompt the mod reported is over with the turn
-    if (e.reason === 'aborted' || e.reason === 'error' || e.reason === 'refusal') await sendOrSpool($, 'turn_completed', { endReason: e.reason })
+    const at = Date.now()
+    const otherTurn = !!e.agentId || !!(st.permissionTurnId && e.turnId && st.permissionTurnId !== e.turnId)
+    await settleAsks($, undefined, undefined, !otherTurn).catch(() => {})
+    if (e.reason === 'aborted' || e.reason === 'error' || e.reason === 'refusal') await sendOrSpool($, 'turn_completed', { endReason: e.reason, completedAt: new Date(at).toISOString(), ...(otherTurn ? { otherTurn: true } : {}) })
     // 2026-11-03 Claude Code doesn't run every Stop for every end of a turn
     // (2.1.317: a turn its loop ends runs Stop without the in-process hooks,
     // and a tool can end a turn), and then this turn stayed open on the board
     // for good. If no Stop came for this turn shortly after it completed, the
     // end is reported from here; a Stop that comes later is the same turn
     // (the daemon doesn't count it twice).
-    else { const at = Date.now(); $.clock.after(STOP_GRACE_MS, () => { stopFallback($, at, e.reason).catch(() => {}) }); expectClassic($, 'Stop') }
+    else { $.clock.after(STOP_GRACE_MS, () => { stopFallback($, at, e.reason, otherTurn).catch(() => {}) }); expectClassic($, 'Stop') }
     return next(e)
   })
 
@@ -1314,9 +1539,19 @@ export function register(on, options) {
     return r
   })
 
-  // The tool runs: a prompt the mod reported for it was answered in the terminal.
+  // Unlike entry to tool.call, its reply means this exact call resolved. A
+  // classic PostToolUse may be skipped; the terminal progress hint is earlier.
   on('tool.call', async ($, e, next) => {
     if (e && Object.keys(st.watchAsks).length) await settleAsks($, e.tool_use_id || null, e.tool).catch(() => {})
+    const result = await next(e)
+    if (e?.tool === 'Bash') try { settleWatchedBash($, e.tool_use_id) } catch {}
+    return result
+  })
+
+  on('ui.render', { component: 'ToolProgress' }, async ($, e, next) => {
+    if (e.surface === 'terminal' && e.props?.kind === 'background_hint' && (!e.props.tool_use_id || e.props.tool_use_id === e.requestId)) {
+      try { settleWatchedBash($, e.requestId) } catch {}
+    }
     return next(e)
   })
 
@@ -1359,6 +1594,8 @@ export function register(on, options) {
   on('command.run', { command: 'checkpoints' }, async ($, e) => paneCommand($, e.args))
   on('command.run', { command: 'cp-decisions' }, async ($) => decisionsCommand($))
   on('command.run', { command: 'leftoff-decisions' }, async ($) => decisionsCommand($))
+  on('command.run', { command: 'cp-goal' }, async ($, e) => goalCommand($, e.args))
+  on('command.run', { command: 'cp-clear' }, async ($, e) => clearCommand($, e.args))
 
   on('ui.render', { component: 'Pane' }, async ($, e, next) => {
     if (e.requestId !== PANE_ID) return next(e)
