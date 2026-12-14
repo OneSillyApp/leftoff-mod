@@ -700,7 +700,7 @@ const SESSION_ORDER = ['id', 'title', 'title_source', 'machine', 'cwd', 'repo', 
 export const SESSION_EXTRA = ['inTurn', 'needsInput', 'backgroundTasks', 'turnsSinceCheckpoint', 'dormantStretch',
   'finalCheckpointDone', 'firstPrompt', 'lastPreview', 'lastNotification', 'lastEventAt', 'statusChanges', 'folder',
   'pid', 'tty', 'outerTty', 'pidStartedAt', 'pidSource', 'term', 'closedAt', 'answers', 'lastNotificationMessage', 'needsInputAt', 'terminalPermissionState', 'question', 'questionAt',
-  'startSource', 'historyTurns', 'healedAt', 'healedVia', 'archivedReason', 'backend', 'prLinks', 'prUnlinked', 'todos', 'files', 'startRepo', 'editedRepos', 'parked', 'nonInteractive', 'transcriptCwd', 'doubtedCheckpoints', 'liveLink', 'transcriptTurns', 'wasLive', 'headless', 'startedFrom', 'startProject', 'backgroundList', 'doneAt', 'doneKeepRunning', 'recap', 'reviewed', 'wtLook', 'prShort', 'decisionsGiven', 'ccGoal']
+  'startSource', 'historyTurns', 'healedAt', 'healedVia', 'archivedReason', 'backend', 'prLinks', 'prUnlinked', 'todos', 'files', 'startRepo', 'editedRepos', 'parked', 'nonInteractive', 'transcriptCwd', 'doubtedCheckpoints', 'liveLink', 'transcriptTurns', 'wasLive', 'headless', 'startedFrom', 'startProject', 'backgroundList', 'doneAt', 'doneKeepRunning', 'autoParked', 'graduatedAt', 'recap', 'reviewed', 'wtLook', 'prShort', 'decisionsGiven', 'ccGoal']
 
 export const SESSION_FIELDS = ['id', 'title', 'titleSource', 'machine', 'cwd', 'repo', 'transcriptPath', 'model', 'surface', 'capture',
   'status', 'startedAt', 'lastActivityAt', 'lastHeartbeatAt', 'endedAt', 'endReason', 'turns', 'lastCheckpointId',
@@ -827,15 +827,19 @@ export const TERM_ENV_KEYS = [
 
 // 2026-11-09 Rex sets REX_SESSION, REX_BLOCK and REX_SERVER in every terminal, and
 // REX_BIN_DIR (the folder of its own `rex`): https://www.superlogical.com/rex/docs/automate/cli.md
-// -> { rexSession, rexBlock, rexServer?, rexBinDir? } or null (not a Rex terminal).
+// 2026-12-08 Rex Server 1.0.0 sets only REX_BLOCK (and REX_SERVER): "Anywhere a command takes a
+// session, you can also pass the full ID of a block" (automate/cli). A block alone is a Rex
+// terminal; the old pair still is. A REX_SESSION that isn't a clean id is dropped, never fatal.
+// -> { rexBlock, rexSession?, rexServer?, rexBinDir? } or null (not a Rex terminal).
 const REX_ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/
 export const rexIdOk = (v) => typeof v === 'string' && REX_ID.test(v)
 export function rexIds(env = {}) {
   const e = env || {}
   const session = e.REX_SESSION ? String(e.REX_SESSION) : ''
   const block = e.REX_BLOCK ? String(e.REX_BLOCK) : ''
-  if (!rexIdOk(session) || !rexIdOk(block)) return null
-  const out = { rexSession: session, rexBlock: block }
+  if (!rexIdOk(block)) return null
+  const out = { rexBlock: block }
+  if (rexIdOk(session)) out.rexSession = session
   const plain = (v) => v && String(v).length < 512 && !/[\x00-\x1f]/.test(String(v))
   if (plain(e.REX_SERVER)) out.rexServer = String(e.REX_SERVER)
   if (plain(e.REX_BIN_DIR) && String(e.REX_BIN_DIR).startsWith('/')) out.rexBinDir = String(e.REX_BIN_DIR)
@@ -1095,6 +1099,7 @@ export function applyEvent(s, ev) {
   // reopened process, codex resume) or a new prompt after the park clears it;
   // replayed older events (a Codex rollout read again) don't.
   if (s.parked && ms(at) > ms(s.parked.at) && unparks(s, ev, d)) delete s.parked
+  if (s.autoParked && ms(at) > ms(s.autoParked.at) && unparks(s, ev, d)) delete s.autoParked
   const handledPermission = (s.terminalPermissionState || s.capture === 'mod') && terminalPermissionEvent(s, ev, d, at)
   switch (ev.type) {
     case 'session.parked': {
@@ -1115,7 +1120,8 @@ export function applyEvent(s, ev) {
     case 'session.started':
       if (d.parentSessionId && d.parentSessionId !== s.id) s.parentSessionId = d.parentSessionId
       if (d.source === 'resume' || d.source === 'fork' || d.source === 'clear') { s.endedAt = null; s.endReason = null; s.closedAt = null }
-      if (d.source === 'resume') s.startSource = 'resume' // a conversation that already had turns before Leftoff saw this process
+      if (d.source === 'resume' && s.startSource !== 'fork') s.startSource = 'resume' // a conversation that already had turns before Leftoff saw this process (a fork's own first run is a --resume: it stays a fork)
+      if (d.source === 'fork' && s.parentSessionId) s.startSource = 'fork' // 2026-12-09 a real fork (Fork from here, Codex's forked_from_id) keeps its parent's Stack (src/stacks.js)
       if (d.source === 'clear' && s.parentSessionId) s.startSource = 'clear' // 0.9.15: the same tab after /clear (its goal may carry on)
       if (s.capture === 'mod') s.lastHeartbeatAt = at
       break
